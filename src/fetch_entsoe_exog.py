@@ -23,6 +23,9 @@ stored value minus --overlap_days (default 3; re-fetches revised/late-published
 forecasts) and merged into the file, new values overriding old ones. A zone with no
 stored columns, or whose stored data starts well after --start, is fetched in full.
 --full ignores the existing file and re-fetches everything.
+
+The file is saved after every zone, so a run that is stopped part-way (e.g. a CI time
+limit) keeps the zones it finished and the next run continues from there.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ import time
 
 import pandas as pd
 
-from config import BRUSSELS_TZ, ENTSOE_TOKEN, TZ, redact, repo_path
+from config import BRUSSELS_TZ, ENTSOE_CLIENT_KWARGS, ENTSOE_TOKEN, TZ, redact, repo_path
 from exog import normalise_load, normalise_wind_solar
 from fetch_prices import build_chunks
 from incremental import merge_new, plan_start
@@ -111,8 +114,9 @@ merge_exog = merge_new
 
 
 def fetch_all(client, wind_zones, price_zones, chunks, retries: int = 4, sleep: float = 0.5,
-              load_zones=()) -> pd.DataFrame:
-    """`chunks` is a list of (start, end), or a callable (kind, zone) -> list of (start, end)."""
+              load_zones=(), on_zone=None) -> pd.DataFrame:
+    """`chunks` is a list of (start, end), or a callable (kind, zone) -> list of (start, end).
+    `on_zone(df)`, if given, is called with each finished zone's frame (used to checkpoint)."""
     parts = []
     for kind, zones in (("wind_solar", wind_zones), ("load", load_zones), ("price", price_zones)):
         for zone in zones:
@@ -124,6 +128,8 @@ def fetch_all(client, wind_zones, price_zones, chunks, retries: int = 4, sleep: 
                 continue
             print(f"  ok: {df.notna().sum().to_dict()}")
             parts.append(df)
+            if on_zone is not None:
+                on_zone(df)
     if not parts:
         raise RuntimeError("No ENTSO-E exog data could be fetched")
     return pd.concat(parts, axis=1).sort_index()
@@ -167,12 +173,21 @@ def main() -> None:
             print(f"  from {zs.date()}" + ("" if zs > start else " (full)"))
         return build_chunks(zs, end, freq=args.chunk)
 
-    new = fetch_all(EntsoePandasClient(api_key=token), args.wind_zones, args.price_zones, chunks_for,
-                    args.retries, args.sleep, load_zones=args.load_zones)
-    df = merge_exog(existing, new)
-    df.index.name = "timestamp"
     out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(out)
+    saved = {"df": existing}
+
+    def checkpoint(part: pd.DataFrame) -> None:
+        df = merge_exog(saved["df"], part)
+        df.index.name = "timestamp"
+        df.to_parquet(out)
+        saved["df"] = df
+        print(f"  saved {out.name} ({len(df):,} rows, {len(df.columns)} columns)")
+
+    # chunks_for reads `existing` (the file as it was at the start), so zones fetched in
+    # this run are not re-planned from the checkpoints written along the way.
+    fetch_all(EntsoePandasClient(api_key=token, **ENTSOE_CLIENT_KWARGS), args.wind_zones, args.price_zones,
+              chunks_for, args.retries, args.sleep, load_zones=args.load_zones, on_zone=checkpoint)
+    df = saved["df"]
 
     meta = {
         "fetched_at": pd.Timestamp.now(tz=TZ).isoformat(),

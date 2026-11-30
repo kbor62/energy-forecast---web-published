@@ -26,6 +26,11 @@ EUR_TO_NOK = 10.83
 # Used by fetch_prices.py only.
 ENTSOE_TOKEN = os.environ.get("ENTSOE_TOKEN", "")
 
+# entsoe-py client settings. Its defaults (no timeout, 3 tries 60 s apart) let one stalled
+# request hang for good and stack up with the scripts' own retries. A request that has not
+# answered after ENTSOE_TIMEOUT seconds fails and the scripts' own retry loop takes over.
+ENTSOE_CLIENT_KWARGS = {"timeout": 60, "retry_count": 2, "retry_delay": 10}
+
 # MET Norway Frost API (https://frost.met.no/), read from .env.
 # Used by fetch_weather.py.
 FROST_CLIENT_ID = os.environ.get("FROST_CLIENT_ID", "")

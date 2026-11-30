@@ -17,7 +17,7 @@ import json
 import time
 import pandas as pd
 
-from config import BRUSSELS_TZ, ENTSOE_TOKEN, TZ, redact, repo_path
+from config import BRUSSELS_TZ, ENTSOE_CLIENT_KWARGS, ENTSOE_TOKEN, TZ, redact, repo_path
 from incremental import plan_start
 
 ZONES_HINT = "NO_1 Oslo, NO_2 Kristiansand, NO_3 Trondheim, NO_4 Tromso, NO_5 Bergen"
@@ -76,7 +76,7 @@ def main() -> None:
     parquet_path = csv_path.with_suffix(".parquet")
     csv_path.parent.mkdir(parents=True, exist_ok=True)
 
-    client = EntsoePandasClient(api_key=token)
+    client = EntsoePandasClient(api_key=token, **ENTSOE_CLIENT_KWARGS)
     old = None
     if parquet_path.exists() and not args.full:
         old = pd.read_parquet(parquet_path)
