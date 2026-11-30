@@ -17,11 +17,13 @@ concurrency:
 
 env:
   MODEL_TAG: lgbm_ex_nwp_tdiff_sameh_dl33
+  PYTHONUNBUFFERED: "1"   # show progress in the log instead of buffering it until a step ends
 
 jobs:
   forecast:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The first run downloads the full history (2020-) and trains; later runs are incremental.
+    timeout-minutes: 180
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -36,26 +38,44 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Raw downloads are kept between runs so fetches are incremental.
-      # A missed cache (first run, or >7 days unused) only means one full download.
+      # Raw downloads and trained models are kept between runs so fetches are incremental
+      # and training can be skipped. A missed cache (first run, or >7 days unused) only
+      # means one full download and a retrain.
       - name: Restore data cache
         uses: actions/cache/restore@v4
         with:
-          path: data
+          path: |
+            data
+            models
           key: data-${{ github.run_id }}
           restore-keys: data-
+
+      # Retrain on Mondays, on manual runs, and whenever no model is cached; otherwise
+      # forecast with the cached model (fresh data, --skip-train).
+      - name: Decide whether to retrain
+        id: plan
+        run: |
+          if [ -f "models/$MODEL_TAG/manifest.json" ] && [ "$(date -u +%u)" != "1" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "train_flag=--skip-train" >> "$GITHUB_OUTPUT"
+            echo "Using cached model models/$MODEL_TAG"
+          else
+            echo "train_flag=" >> "$GITHUB_OUTPUT"
+            echo "Retraining"
+          fi
 
       - name: Fetch, train and forecast
         env:
           ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
           FROST_CLIENT_ID: ${{ secrets.FROST_CLIENT_ID }}
-        run: python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
+        run: python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh ${{ steps.plan.outputs.train_flag }}
 
       - name: Save data cache
         if: always() && hashFiles('data/**') != ''
         uses: actions/cache/save@v4
         with:
-          path: data
+          path: |
+            data
+            models
           key: data-${{ github.run_id }}
 
       - name: Build site
