@@ -7,3 +7,9 @@ __pycache__/
 data/
 models/
 figs/
+
+# Built by src/build_site.py (GitHub Pages)
+site/
+
+# Local scratch
+Claude outputs/

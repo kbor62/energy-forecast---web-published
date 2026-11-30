@@ -1,0 +1,69 @@
+name: Daily forecast
+
+on:
+  schedule:
+    # 13:17 UTC = 14:17 Oslo in winter, 15:17 in summer; after the D+1 auction prices (~13:00 CET)
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+env:
+  MODEL_TAG: lgbm_ex_nwp_tdiff_sameh_dl33
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Raw downloads are kept between runs so fetches are incremental.
+      # A missed cache (first run, or >7 days unused) only means one full download.
+      - name: Restore data cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: data-${{ github.run_id }}
+          restore-keys: data-
+
+      - name: Fetch, train and forecast
+        env:
+          ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
+          FROST_CLIENT_ID: ${{ secrets.FROST_CLIENT_ID }}
+        run: python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
+
+      - name: Save data cache
+        if: always() && hashFiles('data/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: data-${{ github.run_id }}
+
+      - name: Build site
+        run: python src/build_site.py --tag "$MODEL_TAG" --out site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
