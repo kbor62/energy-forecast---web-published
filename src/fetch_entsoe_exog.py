@@ -11,7 +11,7 @@ backtest_rolling.py and forecast.py read with --exog_file. How the columns are u
 Requires ENTSOE_TOKEN in .env (same as fetch_prices.py). Zone codes are entsoe-py
 areas, e.g. DE_LU, DK_1, DK_2, SE_3, SE_4, NO_2, NL, GB.
 
-    python src/fetch_entsoe_exog.py
+    python src/fetch_entsoe_exog.py --zone NO_2 --out data/entsoe_exog_NO_2.parquet
     python src/fetch_entsoe_exog.py --wind_zones DE_LU DK_1 --price_zones NO_2 SE_3 --load_zones NO_1 --start 2023-01-01
 
 A zone that fails (no data, API error after retries) is skipped with a warning; the
@@ -36,14 +36,15 @@ import time
 
 import pandas as pd
 
-from config import BRUSSELS_TZ, ENTSOE_CLIENT_KWARGS, ENTSOE_TOKEN, TZ, redact, repo_path
+from config import BRUSSELS_TZ, DEFAULT_ZONE, ENTSOE_CLIENT_KWARGS, ENTSOE_TOKEN, TZ, redact, repo_path, zone_config
 from exog import normalise_load, normalise_wind_solar
 from fetch_prices import build_chunks
 from incremental import merge_new, plan_start
 
-DEFAULT_WIND_ZONES = ["DE_LU", "DK_1", "DK_2", "SE_3"]
-DEFAULT_PRICE_ZONES = ["NO_2", "SE_3", "DK_1", "DE_LU"]
-DEFAULT_LOAD_ZONES = ["NO_1"]
+# Defaults come from the forecast zone in config.ZONES (--zone); explicit lists override.
+DEFAULT_WIND_ZONES = zone_config(DEFAULT_ZONE)["wind_zones"]
+DEFAULT_PRICE_ZONES = zone_config(DEFAULT_ZONE)["price_zones"]
+DEFAULT_LOAD_ZONES = zone_config(DEFAULT_ZONE)["load_zones"]
 
 
 def _with_retries(fn, what: str, retries: int, sleep: float):
@@ -137,9 +138,11 @@ def fetch_all(client, wind_zones, price_zones, chunks, retries: int = 4, sleep: 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fetch ENTSO-E wind/solar and load forecasts and neighbour prices")
-    ap.add_argument("--wind_zones", nargs="*", default=DEFAULT_WIND_ZONES, help="Zones for wind/solar day-ahead forecasts")
-    ap.add_argument("--price_zones", nargs="*", default=DEFAULT_PRICE_ZONES, help="Zones for day-ahead prices")
-    ap.add_argument("--load_zones", nargs="*", default=DEFAULT_LOAD_ZONES, help="Zones for day-ahead total load forecasts")
+    ap.add_argument("--zone", default=DEFAULT_ZONE,
+                    help="Forecast zone; its wind/price/load zone lists in config.ZONES are the defaults")
+    ap.add_argument("--wind_zones", nargs="*", default=None, help="Zones for wind/solar day-ahead forecasts")
+    ap.add_argument("--price_zones", nargs="*", default=None, help="Zones for day-ahead prices")
+    ap.add_argument("--load_zones", nargs="*", default=None, help="Zones for day-ahead total load forecasts")
     ap.add_argument("--start", default="2020-01-01")
     ap.add_argument("--end", default=None, help="Default: now + 2 days")
     ap.add_argument("--out", default="data/entsoe_exog.parquet")
@@ -149,6 +152,11 @@ def main() -> None:
     ap.add_argument("--overlap_days", type=int, default=3, help="Incremental update: re-fetch this many days before the last stored value")
     ap.add_argument("--full", action="store_true", help="Ignore an existing file and fetch the whole history")
     args = ap.parse_args()
+    zc = zone_config(args.zone)
+    for key in ("wind_zones", "price_zones", "load_zones"):
+        if getattr(args, key) is None:
+            setattr(args, key, list(zc[key]))
+    print(f"Zone {args.zone}: wind/solar {args.wind_zones}, prices {args.price_zones}, load {args.load_zones}")
 
     token = ENTSOE_TOKEN.strip()
     if not token or token.startswith("paste-your"):
@@ -191,6 +199,7 @@ def main() -> None:
 
     meta = {
         "fetched_at": pd.Timestamp.now(tz=TZ).isoformat(),
+        "zone": args.zone,
         "start": str(start), "end": str(end),
         "wind_zones": args.wind_zones, "price_zones": args.price_zones, "load_zones": args.load_zones,
         "rows": int(len(df)),

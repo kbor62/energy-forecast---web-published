@@ -82,6 +82,9 @@ in git.
                   Bank rate newer than 7 days is stored, and as the fixed rate
                   for backtest/EDA/feature-importance figures (see 5.6).
       TZ          "Europe/Oslo"
+      ZONES       the bidding zones that can be forecast (NO_1, NO_2) and, per
+                  zone, the ENTSO-E series (5.2), Open-Meteo groups (5.3) and
+                  Frost station (5.4) fetched for it. DEFAULT_ZONE = NO_1.
 
 2.4 First run
     The first run downloads the full history from 2020 onwards for every
@@ -99,13 +102,18 @@ in git.
 3.1 Production setup (D+2/D+3, run after ~13:00)
 
       python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
+      python run_pipeline.py --zone NO_2 --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
 
-    This fetches prices, EUR/NOK, ENTSO-E exog data and Open-Meteo forecasts,
-    rebuilds features, retrains and writes the forecast.
+    This fetches prices, EUR/NOK, ENTSO-E exog data and Open-Meteo forecasts
+    for the zone (--zone, default NO_1), rebuilds features, retrains and writes
+    the forecast. Every zone-specific file carries the zone in its name, so the
+    zones can share data\ and models\:
 
-      Model:     models\lgbm_ex_nwp_tdiff_sameh_dl33\
-      Forecast:  data\forecast_lgbm_ex_nwp_tdiff_sameh_dl33.csv / .json
-      Plot:      figs\forecast_lgbm_ex_nwp_tdiff_sameh_dl33_<origin>.png
+      Model:     models\lgbm_NO1_ex_nwp_tdiff_sameh_dl33\
+      Forecast:  data\forecast_lgbm_NO1_ex_nwp_tdiff_sameh_dl33.csv / .json
+      Plot:      figs\forecast_lgbm_NO1_ex_nwp_tdiff_sameh_dl33_<origin>.png
+      Inputs:    data\entsoe_<zone>_2020-01-01_now, entsoe_exog_<zone>,
+                 nwp_openmeteo_<zone>, features_<zone> (.parquet)
 
     Run it after the D+1 auction results are published (about 13:00), so the
     last known price hour is 23:00 on D+1.
@@ -179,7 +187,22 @@ Nothing runs by itself. Use Windows Task Scheduler (or cron/GitHub Actions).
     Each run stores data\forecast_archive\metno_<issued>.parquet (about 20 KB),
     named by MET's model-run time; the same run is never stored twice.
 
-4.3 Check after each run
+4.3 GitHub Actions (.github/workflows/forecast.yml)
+    Runs daily at 13:17 UTC. One job per zone (matrix NO_1, NO_2) runs the
+    production setup in parallel; each zone has its own cache (data-<zone>-*)
+    of data\ and models\, retrains on Mondays and on manual runs, and uploads
+    its page (site/<label>/) as an artifact. A deploy job then combines the
+    pages, writes site/index.html (build_site.py --index) and publishes to
+    GitHub Pages once. One zone failing does not stop the other; the index
+    names a zone that has no forecast in that run.
+    Site: <label>/ per zone (index.html, feed.json, forecast.json/.csv/.png);
+    the root feed.json etc. are NO1, so links from the single-zone site work.
+    Test runs: start the workflow by hand on another branch, or on main with
+    "deploy" unticked. Nothing is published; download the "site" artifact.
+    Caches saved on a branch are only used by that branch.
+    New zone: add it to ZONES (src\config.py) and to the matrix.
+
+4.4 Check after each run
     * The wrapper exits with an error if a required step fails; a failed
       optional download (EUR/NOK, MET snapshot) only warns.
     * forecast_<model>.json shows the origin; it should be 23:00 of the
@@ -192,11 +215,11 @@ Nothing runs by itself. Use Windows Task Scheduler (or cron/GitHub Actions).
 -------------------------------------------------------------------------------
 
   script                        source                 output (data\)              key
-  src\fetch_prices.py           ENTSO-E A44, NO1       entsoe_NO_1_2020-01-01_now  ENTSOE_TOKEN
-  src\fetch_entsoe_exog.py      ENTSO-E A44/A65/A69    entsoe_exog.parquet         ENTSOE_TOKEN
-  src\fetch_openmeteo.py        Open-Meteo             nwp_openmeteo.parquet       -
+  src\fetch_prices.py           ENTSO-E A44, zone      entsoe_<zone>_2020-01-01_now ENTSOE_TOKEN
+  src\fetch_entsoe_exog.py      ENTSO-E A44/A65/A69    entsoe_exog_<zone>.parquet  ENTSOE_TOKEN
+  src\fetch_openmeteo.py        Open-Meteo             nwp_openmeteo_<zone>.parquet -
   src\fx.py                     Norges Bank            eurnok.parquet              -
-  src\fetch_weather.py          MET Frost (Blindern)   weather_oslo.parquet        FROST_CLIENT_ID
+  src\fetch_weather.py          MET Frost (station)    weather_<zone>.parquet      FROST_CLIENT_ID
   src\fetch_weather_forecast.py MET Locationforecast   weather_forecast.parquet    -
                                                        + forecast_archive\
 
@@ -204,18 +227,19 @@ Every download also writes a _meta.json with the range, row count and fetch
 time.
 
 5.1 Prices (fetch_prices.py)
-    NO1 day-ahead prices from 2020-01-01 to now + 2 days, in EUR/MWh,
+    Day-ahead prices of the zone from 2020-01-01 to now + 2 days, in EUR/MWh,
     aggregated to hourly (15-minute prices since Oct 2025 are averaged per
     hour; up to a few missing hours are filled). Stored as .parquet and .csv.
 
 5.2 ENTSO-E exogenous data (fetch_entsoe_exog.py)
     Column prefixes:
       wind_<ZONE>_MW, solar_<ZONE>_MW  day-ahead wind/solar forecast (A69)
-                                       default zones DE_LU, DK_1, DK_2, SE_3
-      load_<ZONE>_MW                   day-ahead load forecast (A65), NO_1
+      load_<ZONE>_MW                   day-ahead load forecast (A65)
       price_<ZONE>_EUR_MWh             neighbour day-ahead prices (A44)
-                                       default zones NO_2, SE_3, DK_1, DE_LU
-    Change zones with --wind_zones, --load_zones, --price_zones (entsoe-py area
+    The zones come from ZONES in src\config.py for --zone:
+      NO_1  wind/solar DE_LU DK_1 DK_2 SE_3; load NO_1; prices NO_2 SE_3 DK_1 DE_LU
+      NO_2  wind/solar DE_LU DK_1 DK_2 SE_3; load NO_2; prices NO_1 NO_5 DK_1 DE_LU NL
+    Override with --wind_zones, --load_zones, --price_zones (entsoe-py area
     codes). A new zone is fetched in full; existing zones incrementally. A zone
     that fails is skipped with a warning; the run fails only if nothing arrives.
 
@@ -228,6 +252,10 @@ time.
       nwp_wind_SE3  wind speed 100 m   Lake Vanern area
       nwp_solar_DE  shortwave rad.     Bavaria, Baden-Wurttemberg, central Germany
       nwp_temp_NO1  temperature 2 m    Oslo, Hamar
+      nwp_temp_NO2  temperature 2 m    Kristiansand, Stavanger
+    --zone fetches the groups listed for the zone in ZONES (NO_1: the wind and
+    solar groups + nwp_temp_NO1; NO_2: the same + nwp_temp_NO2); --groups
+    overrides. An existing file that lacks a group is fetched in full.
     The archive starts in 2024. Earlier hours are filled with ERA5 reanalysis
     (same points, same value for every lead); without the fill the model learns
     "weather present" as a time indicator. --no_reanalysis disables the fill.
@@ -338,7 +366,7 @@ time.
 
 6.7 Model directory names
     run_pipeline.py builds the directory name from the options, in this order:
-      models\lgbm[_wx][_ex][_nwp][_t<mode>][_dl<lag>]
+      models\lgbm_<label>[_wx][_ex][_nwp][_t<mode>][_dl<lag>]     (label NO1, NO2)
     _t<mode> is omitted for level, _dl<lag> for 11. Backtest outputs use the
     same suffixes plus _o<hour> for --origin_hour.
 
@@ -447,11 +475,13 @@ keys or network. Run them after every code change and every library upgrade.
     frost.met.no).
 
 9.6 Changing zones, stations or areas
-    * Price zone: run_pipeline.py --zone <ZONE> (entsoe-py area code). Use a
-      separate output file or --full (5.7).
-    * ENTSO-E zones: fetch_entsoe_exog.py options (5.2); retrain afterwards.
-    * Open-Meteo points/areas: defined in src\fetch_openmeteo.py; re-fetch with
-      --full and retrain.
+    * Price zone: run_pipeline.py --zone <ZONE>. A new zone needs an entry in
+      ZONES (src\config.py), a backtest (7.1) and, for the daily run, a
+      matrix entry in .github/workflows/forecast.yml (4.3).
+    * ENTSO-E zones per forecast zone: ZONES in src\config.py (5.2); re-fetch
+      the exog file with --full and retrain.
+    * Open-Meteo points/areas: GROUPS in src\fetch_openmeteo.py, chosen per zone
+      in ZONES; re-fetch with --full and retrain.
 
 9.7 Changing the forecast logic
     Add or change features in src\features.py (calendar, price history),
@@ -505,6 +535,11 @@ keys or network. Run them after every code change and every library upgrade.
     sudden price rises.
   * Not included: reservoir filling (NVE), cross-border capacities and flows,
     generation outages.
+  * The --weather variant is NO1 only (the MET snapshots are for Oslo);
+    other zones use --nwp.
+  * NO2 uses the NO1 feature set with NO2's own load, temperature and
+    neighbour prices; it has not been tuned separately (backtest before
+    relying on it).
   * Observed-weather variant: one station (Oslo) stands in for NO1; MET
     forecasts are hourly for about 60 h, then 6-hourly without precipitation.
 

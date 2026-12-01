@@ -4,12 +4,20 @@ Convenience wrapper for the energy forecast pipeline.
 
 Runs: fetch data -> build features -> train -> forecast -> (optional) backtest.
 Every run retrains unless --skip-train is given. The model directory is named
-from the options: models/lgbm[_wx][_ex][_nwp][_t<mode>][_dl<lag>]. Each step can
-also be run by hand; see README.md.
+from the zone and the options: models/lgbm_<ZONE>[_wx][_ex][_nwp][_t<mode>][_dl<lag>]
+(<ZONE> = NO1, NO2, ...). Each step can also be run by hand; see README.md.
+
+Zones (--zone, default NO_1) are configured in src/config.py (ZONES): which ENTSO-E
+series and weather-model groups are fetched for that zone. All zone-specific files get
+the zone in their name (data/entsoe_exog_<zone>.parquet, data/nwp_openmeteo_<zone>.parquet,
+data/features_<zone>.parquet, ...), so several zones can share one data/ folder.
 
 Production (D+2/D+3, run after ~13:00 when the D+1 auction prices are published):
   python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
-      -> models/lgbm_ex_nwp_tdiff_sameh_dl33, data/forecast_lgbm_ex_nwp_tdiff_sameh_dl33.csv
+      -> models/lgbm_NO1_ex_nwp_tdiff_sameh_dl33, data/forecast_lgbm_NO1_ex_nwp_tdiff_sameh_dl33.csv
+
+  Same for NO2:
+  python run_pipeline.py --zone NO_2 --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh
 
   Same, fresh data but no retraining (e.g. daily, with weekly retraining):
   python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh --skip-train
@@ -18,7 +26,7 @@ Production (D+2/D+3, run after ~13:00 when the D+1 auction prices are published)
   python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh --skip-fetch --backtest --backtest-start "2026-01-01 00:00" --backtest-end "2026-08-31 00:00" --backtest-origin-hour 23
 
 Other setups:
-  python run_pipeline.py                  price only, D+1 before the auction (fallback, models/lgbm)
+  python run_pipeline.py                  price only, D+1 before the auction (fallback, models/lgbm_NO1)
   python run_pipeline.py --exog           D+1 before the auction (run before ~12:00) with ENTSO-E
                                           wind/solar/load forecasts and neighbour prices
   python run_pipeline.py --weather        observed Oslo weather (Frost) for training, latest MET
@@ -39,6 +47,32 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from config import DEFAULT_ZONE, ZONES, zone_config  # noqa: E402
+
+
+def zone_paths(zone: str, exog_file=None, nwp_file=None, weather_file=None) -> dict:
+    """Default file names for one zone (explicit paths win). All relative to the repo root."""
+    return {
+        "price_csv": f"data/entsoe_{zone}_2020-01-01_now.csv",
+        "price_parquet": f"data/entsoe_{zone}_2020-01-01_now.parquet",
+        "features": f"data/features_{zone}.parquet",
+        "exog": exog_file or f"data/entsoe_exog_{zone}.parquet",
+        "nwp": nwp_file or f"data/nwp_openmeteo_{zone}.parquet",
+        "weather": weather_file or f"data/weather_{zone}.parquet",
+    }
+
+
+def model_tag(zone: str, weather=False, exog=False, nwp=False, target_mode="level", decision_lag_hours=11) -> str:
+    """Model directory name, e.g. lgbm_NO1_ex_nwp_tdiff_sameh_dl33 (also the forecast/site tag)."""
+    tag = f"lgbm_{zone_config(zone)['label']}"
+    tag += ("_wx" if weather else "") + ("_ex" if exog else "") + ("_nwp" if nwp else "")
+    if target_mode != "level":
+        tag += f"_t{target_mode}"
+    if decision_lag_hours != 11:
+        tag += f"_dl{decision_lag_hours}"
+    return tag
 
 
 def run_command(cmd, name):
@@ -82,8 +116,9 @@ def main():
 
     parser.add_argument(
         "--zone",
-        default="NO_1",
-        help="Price zone (default: NO_1)"
+        default=DEFAULT_ZONE,
+        choices=list(ZONES),
+        help=f"Price zone (default: {DEFAULT_ZONE}); configured in src/config.py ZONES"
     )
     parser.add_argument(
         "--horizon",
@@ -117,7 +152,7 @@ def main():
         "--weather",
         action="store_true",
         help="Add weather: fetch Frost history + MET forecast snapshot, train with weather, "
-             "forecast from the snapshot. Models go to models/lgbm_wx. "
+             "forecast from the snapshot. Models go to models/lgbm_<ZONE>_wx. NO_1 only. "
              "Needs FROST_CLIENT_ID in .env. --skip-fetch / --skip-weather-fetch skip the weather downloads."
     )
     parser.add_argument(
@@ -125,19 +160,19 @@ def main():
         action="store_true",
         help="Add ENTSO-E exog features: day-ahead wind/solar forecasts of neighbouring zones and neighbour prices "
              "(fetch_entsoe_exog.py, needs ENTSOE_TOKEN). Combines with --weather. Models go to "
-             "models/lgbm[_wx]_ex. --skip-fetch / --skip-exog-fetch skip the download."
+             "models/lgbm_<ZONE>[_wx]_ex. --skip-fetch / --skip-exog-fetch skip the download."
     )
     parser.add_argument(
         "--skip-train",
         action="store_true",
-        help="Skip feature build and training; forecast with the existing models in models/lgbm[_wx][_ex]. "
+        help="Skip feature build and training; forecast with the existing models in models/lgbm_<ZONE>[...]. "
              "Fetching still runs, so this gives a fresh forecast from updated prices/weather/exog"
     )
     parser.add_argument(
         "--nwp",
         action="store_true",
-        help="Add weather-model forecasts (fetch_openmeteo.py -> data/nwp_openmeteo.parquet). Models go to "
-             "models/lgbm[_wx][_ex]_nwp. --skip-fetch / --skip-nwp-fetch skip the download."
+        help="Add weather-model forecasts (fetch_openmeteo.py -> data/nwp_openmeteo_<zone>.parquet). Models go to "
+             "models/lgbm_<ZONE>[_wx][_ex]_nwp. --skip-fetch / --skip-nwp-fetch skip the download."
     )
     parser.add_argument(
         "--skip-nwp-fetch",
@@ -146,8 +181,8 @@ def main():
     )
     parser.add_argument(
         "--nwp-file",
-        default="data/nwp_openmeteo.parquet",
-        help="Open-Meteo NWP parquet (default: data/nwp_openmeteo.parquet)"
+        default=None,
+        help="Open-Meteo NWP parquet (default: data/nwp_openmeteo_<zone>.parquet)"
     )
     parser.add_argument(
         "--decision-lag-hours",
@@ -170,13 +205,13 @@ def main():
     )
     parser.add_argument(
         "--exog-file",
-        default="data/entsoe_exog.parquet",
-        help="ENTSO-E exog parquet (default: data/entsoe_exog.parquet)"
+        default=None,
+        help="ENTSO-E exog parquet (default: data/entsoe_exog_<zone>.parquet)"
     )
     parser.add_argument(
         "--weather-file",
-        default="data/weather_oslo.parquet",
-        help="Observed weather parquet used for training (default: data/weather_oslo.parquet)"
+        default=None,
+        help="Observed weather parquet used for training (default: data/weather_<zone>.parquet)"
     )
     parser.add_argument(
         "--backtest",
@@ -218,14 +253,22 @@ def main():
     if args.backtest:
         if not args.backtest_start or not args.backtest_end:
             parser.error("--backtest requires both --backtest-start and --backtest-end")
+    # The MET forecast snapshots (fetch_weather_forecast.py) are Oslo-only, so --weather
+    # would train on one place and forecast from another for any other zone.
+    if args.weather and args.zone != "NO_1":
+        parser.error("--weather (observed weather + MET snapshots) is only set up for NO_1; use --nwp")
+
+    zc = zone_config(args.zone)
+    paths = zone_paths(args.zone, args.exog_file, args.nwp_file, args.weather_file)
+    args.exog_file, args.nwp_file, args.weather_file = paths["exog"], paths["nwp"], paths["weather"]
 
     # Paths
     global repo_root
     repo_root = Path(__file__).parent
 
-    price_csv = repo_root / f"data/entsoe_{args.zone}_2020-01-01_now.csv"
-    price_parquet = repo_root / f"data/entsoe_{args.zone}_2020-01-01_now.parquet"
-    features_file = repo_root / "data/features_price_only.parquet"
+    price_csv = repo_root / paths["price_csv"]
+    price_parquet = repo_root / paths["price_parquet"]
+    features_file = repo_root / paths["features"]
 
     print(f"\n{'='*70}")
     print(f"Energy Forecast Pipeline")
@@ -270,7 +313,8 @@ def main():
                     raise FileNotFoundError(f"--weather needs {weather_path}; run without --skip-fetch / --skip-weather-fetch first")
             else:
                 run_command(
-                    [sys.executable, "src/fetch_weather.py", "--out", str(weather_path)],
+                    [sys.executable, "src/fetch_weather.py", "--station", zc["frost_station"],
+                     "--out", str(weather_path)],
                     "1b: Fetch weather history (Frost)"
                 )
                 # Snapshot is best-effort: forecast.py falls back to observations (with a warning).
@@ -289,7 +333,7 @@ def main():
                     raise FileNotFoundError(f"--exog needs {exog_path}; run without --skip-fetch / --skip-exog-fetch first")
             else:
                 run_command(
-                    [sys.executable, "src/fetch_entsoe_exog.py", "--out", str(exog_path)],
+                    [sys.executable, "src/fetch_entsoe_exog.py", "--zone", args.zone, "--out", str(exog_path)],
                     "1c: Fetch ENTSO-E wind/solar forecasts and neighbour prices"
                 )
 
@@ -308,7 +352,7 @@ def main():
                     raise FileNotFoundError(f"--nwp needs {nwp_path}; run without --skip-fetch / --skip-nwp-fetch first")
             else:
                 run_command(
-                    [sys.executable, "src/fetch_openmeteo.py", "--out", str(nwp_path)],
+                    [sys.executable, "src/fetch_openmeteo.py", "--zone", args.zone, "--out", str(nwp_path)],
                     "1d: Fetch weather-model forecasts (Open-Meteo)"
                 )
 
@@ -334,13 +378,9 @@ def main():
             "--val_days", str(args.val_days)
         ]
 
-        # Models with extra features are kept apart from the price-only models.
-        suffix = ("_wx" if args.weather else "") + ("_ex" if args.exog else "") + ("_nwp" if args.nwp else "")
-        if args.target_mode != "level":
-            suffix += f"_t{args.target_mode}"
-        if args.decision_lag_hours != 11:
-            suffix += f"_dl{args.decision_lag_hours}"
-        model_dir = repo_root / f"models/lgbm{suffix}"
+        # One model directory per zone and feature set.
+        tag = model_tag(args.zone, args.weather, args.exog, args.nwp, args.target_mode, args.decision_lag_hours)
+        model_dir = repo_root / "models" / tag
         train_cmd.extend(["--out_dir", str(model_dir), "--decision_lag_hours", str(args.decision_lag_hours),
                           "--target_mode", args.target_mode])
         if args.weather:
@@ -348,7 +388,8 @@ def main():
         if args.exog:
             train_cmd.extend(["--exog_file", args.exog_file])
         if args.nwp:
-            train_cmd.extend(["--nwp_file", args.nwp_file])
+            # only this zone's groups, even if the file holds more (e.g. an older shared file)
+            train_cmd.extend(["--nwp_file", args.nwp_file, "--nwp_cols", *zc["nwp_groups"]])
 
         if not args.skip_train:
             run_command(train_cmd, f"3/4: Train ({model_dir.name})")
@@ -384,7 +425,7 @@ def main():
             if args.backtest_origin_hour is not None:
                 backtest_cmd.extend(["--origin_hour", str(args.backtest_origin_hour),
                                      "--snapshot_lag_hours", str(args.backtest_snapshot_lag)])
-            backtest_name = "lgbm"
+            backtest_name = f"lgbm_{zc['label']}"
             if args.weather:
                 backtest_cmd.extend(["--weather_file", args.weather_file,
                                      "--weather_mode", args.backtest_weather_mode])
@@ -393,7 +434,7 @@ def main():
                 backtest_cmd.extend(["--exog_file", args.exog_file])
                 backtest_name += "_ex"
             if args.nwp:
-                backtest_cmd.extend(["--nwp_file", args.nwp_file])
+                backtest_cmd.extend(["--nwp_file", args.nwp_file, "--nwp_cols", *zc["nwp_groups"]])
                 backtest_name += "_nwp"
             if args.target_mode != "level":
                 backtest_name += f"_t{args.target_mode}"
@@ -402,6 +443,11 @@ def main():
             if args.backtest_origin_hour is not None:
                 backtest_name += f"_o{args.backtest_origin_hour}"
 
+            backtest_cmd.extend([
+                "--out_csv", f"data/backtest_rolling_{backtest_name}.csv",
+                "--out_summary", f"data/backtest_rolling_{backtest_name}_by_horizon.csv",
+                "--out_png", f"figs/backtest_rolling_{backtest_name}.png",
+            ])
             run_command(backtest_cmd, "5: Backtest (rolling-origin)")
 
         # Summary

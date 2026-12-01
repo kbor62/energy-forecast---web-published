@@ -5,6 +5,15 @@ on:
     # 13:17 UTC = 14:17 Oslo in winter, 15:17 in summer; after the D+1 auction prices (~13:00 CET)
     - cron: "17 13 * * *"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Publish to GitHub Pages (only ever from main). Off = test run: the site is kept as an artifact."
+        type: boolean
+        default: true
+      retrain:
+        description: "Retrain even if a cached model exists"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -12,21 +21,30 @@ permissions:
   id-token: write
 
 concurrency:
-  group: forecast
+  # One run per branch at a time; a test run on a branch never waits for (or blocks) main.
+  group: forecast-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  MODEL_TAG: lgbm_ex_nwp_tdiff_sameh_dl33
   PYTHONUNBUFFERED: "1"   # show progress in the log instead of buffering it until a step ends
 
 jobs:
   forecast:
+    name: forecast ${{ matrix.label }}
     runs-on: ubuntu-latest
-    # The first run downloads the full history (2020-) and trains; later runs are incremental.
+    # The first run per zone downloads the full history (2020-) and trains; later runs are incremental.
     timeout-minutes: 180
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    strategy:
+      fail-fast: false   # one zone failing must not stop the other
+      matrix:
+        include:
+          - zone: NO_1
+            label: NO1
+          - zone: NO_2
+            label: NO2
+    env:
+      # = run_pipeline.model_tag(zone, exog, nwp, diff_sameh, 33); checked in the first step
+      MODEL_TAG: lgbm_${{ matrix.label }}_ex_nwp_tdiff_sameh_dl33
     steps:
       - uses: actions/checkout@v4
 
@@ -38,24 +56,34 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Raw downloads and trained models are kept between runs so fetches are incremental
-      # and training can be skipped. A missed cache (first run, or >7 days unused) only
-      # means one full download and a retrain.
+      - name: Check MODEL_TAG matches the pipeline
+        run: >-
+          python -c "import run_pipeline as R, sys;
+          t = R.model_tag('${{ matrix.zone }}', exog=True, nwp=True, target_mode='diff_sameh', decision_lag_hours=33);
+          sys.exit(0 if t == '${{ env.MODEL_TAG }}' else 'model_tag ' + t + ' != MODEL_TAG ${{ env.MODEL_TAG }}')"
+
+      # Raw downloads and trained models are kept between runs, one cache per zone, so
+      # fetches are incremental and training can be skipped. A missed cache (first run,
+      # or >7 days unused) only means one full download and a retrain. Caches saved on a
+      # branch are only visible to that branch (and main's are readable from it), so test
+      # runs never change what main uses.
       - name: Restore data cache
         uses: actions/cache/restore@v4
         with:
           path: |
             data
             models
-          key: data-${{ github.run_id }}
-          restore-keys: data-
+          key: data-${{ matrix.zone }}-${{ github.run_id }}
+          restore-keys: data-${{ matrix.zone }}-
 
-      # Retrain on Mondays, on manual runs, and whenever no model is cached; otherwise
-      # forecast with the cached model (fresh data, --skip-train).
+      # Retrain on Mondays, on manual runs (unless retrain is unticked), and whenever no
+      # model is cached; otherwise forecast with the cached model (fresh data, --skip-train).
       - name: Decide whether to retrain
         id: plan
         run: |
-          if [ -f "models/$MODEL_TAG/manifest.json" ] && [ "$(date -u +%u)" != "1" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ -f "models/$MODEL_TAG/manifest.json" ] && { \
+               { [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" != "1" ]; } || \
+               [ "${{ inputs.retrain }}" = "false" ]; }; then
             echo "train_flag=--skip-train" >> "$GITHUB_OUTPUT"
             echo "Using cached model models/$MODEL_TAG"
           else
@@ -67,7 +95,7 @@ jobs:
         env:
           ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
           FROST_CLIENT_ID: ${{ secrets.FROST_CLIENT_ID }}
-        run: python run_pipeline.py --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh ${{ steps.plan.outputs.train_flag }}
+        run: python run_pipeline.py --zone ${{ matrix.zone }} --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh ${{ steps.plan.outputs.train_flag }}
 
       - name: Save data cache
         if: always() && hashFiles('data/**') != ''
@@ -76,14 +104,73 @@ jobs:
           path: |
             data
             models
-          key: data-${{ github.run_id }}
+          key: data-${{ matrix.zone }}-${{ github.run_id }}
 
-      - name: Build site
-        run: python src/build_site.py --tag "$MODEL_TAG" --out site
+      - name: Build zone page
+        run: python src/build_site.py --zone ${{ matrix.zone }} --tag "$MODEL_TAG" --out site/${{ matrix.label }}
 
-      - uses: actions/upload-pages-artifact@v3
+      # Paths in the artifact are relative to site/, so the deploy job gets <label>/...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ matrix.label }}
+          path: site/
+          retention-days: 7
+
+  deploy:
+    # Runs when at least one zone produced a page; publishes them together (Pages replaces
+    # the whole site, so the zones cannot be deployed one by one).
+    needs: forecast
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      publish: ${{ steps.publish.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: site-*
+          path: site
+          merge-multiple: true
+
+      - name: Build index
+        run: python src/build_site.py --index --out site
+
+      - name: Upload combined site (for inspection)
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: site/
+          retention-days: 7
+
+      - name: Decide whether to publish
+        id: publish
+        run: |
+          # inputs.deploy is empty on scheduled runs, which always publish from main
+          if [ "${{ github.ref }}" = "refs/heads/main" ] && [ "${{ inputs.deploy }}" != "false" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"; echo "Publishing"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"; echo "Test run: not publishing (download the 'site' artifact to inspect)"
+          fi
+
+      - if: steps.publish.outputs.go == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
+  pages:
+    needs: deploy
+    # Separate job so test runs on other branches never touch the github-pages environment
+    if: ${{ !cancelled() && needs.deploy.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4
