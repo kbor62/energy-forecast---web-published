@@ -843,6 +843,51 @@ def test_openmeteo_refetches_a_file_that_lacks_a_zone_group():
             FO.fetch_chunk, sys.argv = orig_chunk, orig_argv
 
 
+def test_openmeteo_keeps_finished_chunks_when_a_run_stops():
+    """A run stopped part-way (CI time limit, API failure) keeps the chunks it finished, and
+    the next run continues from the last stored day instead of starting over."""
+    import tempfile
+
+    import fetch_openmeteo as FO
+
+    calls = []
+
+    def fake_chunk(a, b, model, retries=4, groups=None):
+        calls.append(a)
+        if fail_at is not None and len(calls) == fail_at:
+            raise RuntimeError("Open-Meteo forecasts failed: read timeout")
+        idx = pd.date_range(a, b + pd.Timedelta(hours=23), freq="h", tz=TZ)
+        return pd.DataFrame({f"{g}_d{n}": 1.0 for g in groups for n in FO.LEADS}, index=idx)
+
+    orig_chunk, orig_argv = FO.fetch_chunk, sys.argv
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "nwp.parquet"
+        sys.argv = ["fetch_openmeteo.py", "--out", str(out), "--start", "2026-01-01", "--end", "2026-03-31",
+                    "--chunk_days", "30", "--no_reanalysis", "--sleep", "0", "--groups", "nwp_wind_DE"]
+        try:
+            FO.fetch_chunk = fake_chunk
+            fail_at = 3
+            try:
+                FO.main()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("expected the third chunk to fail")
+            kept = pd.read_parquet(out)
+            assert kept.index.max() >= pd.Timestamp("2026-03-01", tz=TZ) - pd.Timedelta(days=2)
+            assert kept.index.max() < pd.Timestamp("2026-03-02", tz=TZ)
+
+            calls.clear()
+            fail_at = None
+            FO.main()
+            assert calls[0] > pd.Timestamp("2026-02-20", tz=TZ)         # resumed, not from 2026-01-01
+            done = pd.read_parquet(out)
+            assert done.index.min() == pd.Timestamp("2026-01-01", tz=TZ)
+            assert done.index.max() >= pd.Timestamp("2026-03-31", tz=TZ)
+        finally:
+            FO.fetch_chunk, sys.argv = orig_chunk, orig_argv
+
+
 def _write_zone_page(site: Path, label: str, generated: str) -> None:
     import json
 

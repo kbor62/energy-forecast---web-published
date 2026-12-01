@@ -30,7 +30,8 @@ No API key; free for non-commercial use (check the Open-Meteo terms otherwise).
     python src/fetch_openmeteo.py --model ecmwf_ifs025 --start 2024-01-01 --full
 
 Incremental like the other fetchers: with an existing file only the tail is fetched
-(last stored day minus --overlap_days) and merged. The end defaults to today + 4 days,
+(last stored day minus --overlap_days) and merged. The file is saved after every chunk,
+so a run that is stopped part-way (e.g. a CI time limit) continues from there next time. The end defaults to today + 4 days,
 so the forecasts needed for a live forecast are included.
 """
 
@@ -261,18 +262,17 @@ def main() -> None:
         fetch_from = start
         print(f"Full fetch {start.date()} -> {end.date()}")
 
+    out.parent.mkdir(parents=True, exist_ok=True)
     edges = list(pd.date_range(fetch_from, end, freq=f"{args.chunk_days}D")) + [end]
-    frames = []
+    df = existing
     for a, b in zip(edges[:-1], edges[1:]):
         b_incl = b - pd.Timedelta(days=1) if b != end else b
         print(f"  {a.date()} .. {b_incl.date()}")
-        frames.append(fetch_chunk(a, b_incl, args.model, groups=groups))
+        chunk = fetch_chunk(a, b_incl, args.model, groups=groups)
+        df = merge_new(df, chunk[~chunk.index.duplicated(keep="last")])
+        df.index.name = "timestamp"
+        df.to_parquet(out)  # checkpoint: a stopped run keeps the chunks it finished
         time.sleep(args.sleep)
-    new = pd.concat(frames).sort_index()
-    new = new[~new.index.duplicated(keep="last")]
-
-    df = merge_new(existing, new)
-    df.index.name = "timestamp"
 
     reanalysis_info = None
     if not args.no_reanalysis:
@@ -294,7 +294,6 @@ def main() -> None:
             print("Reanalysis fill already present")
         reanalysis_info = {"model": REANALYSIS_MODEL, "from": args.reanalysis_start,
                            "rule": "fills each <base>_d<N> before its first archived forecast"}
-    out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out)
 
     meta = {
