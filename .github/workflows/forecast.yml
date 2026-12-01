@@ -14,6 +14,18 @@ on:
         description: "Retrain even if a cached model exists"
         type: boolean
         default: true
+      backtest:
+        description: "Also run the rolling-origin backtest per zone (results as artifact backtest-<zone>)"
+        type: boolean
+        default: false
+      backtest_start:
+        description: "Backtest: first origin"
+        type: string
+        default: "2026-01-01 00:00"
+      backtest_end:
+        description: "Backtest: last origin"
+        type: string
+        default: "2026-08-31 00:00"
 
 permissions:
   contents: read
@@ -32,8 +44,10 @@ jobs:
   forecast:
     name: forecast ${{ matrix.label }}
     runs-on: ubuntu-latest
-    # The first run per zone downloads the full history (2020-) and trains; later runs are incremental.
-    timeout-minutes: 180
+    # The first run per zone downloads the full history (2020-) and trains: close to 3 h for one
+    # zone, longer with two zones sharing the ENTSO-E token. Later runs are incremental (~10 min).
+    # GitHub-hosted runners stop jobs at 360 min.
+    timeout-minutes: 350
     strategy:
       fail-fast: false   # one zone failing must not stop the other
       matrix:
@@ -95,7 +109,25 @@ jobs:
         env:
           ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
           FROST_CLIENT_ID: ${{ secrets.FROST_CLIENT_ID }}
-        run: python run_pipeline.py --zone ${{ matrix.zone }} --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh ${{ steps.plan.outputs.train_flag }}
+          BACKTEST: ${{ inputs.backtest }}
+          BACKTEST_START: ${{ inputs.backtest_start }}
+          BACKTEST_END: ${{ inputs.backtest_end }}
+        run: |
+          extra=()
+          if [ "$BACKTEST" = "true" ]; then
+            extra=(--backtest --backtest-start "$BACKTEST_START" --backtest-end "$BACKTEST_END" --backtest-origin-hour 23)
+          fi
+          python run_pipeline.py --zone ${{ matrix.zone }} --exog --nwp --decision-lag-hours 33 --target-mode diff_sameh ${{ steps.plan.outputs.train_flag }} "${extra[@]}"
+
+      - name: Upload backtest results
+        if: inputs.backtest
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-${{ matrix.label }}
+          path: |
+            data/backtest_rolling_lgbm_${{ matrix.label }}_*
+            figs/backtest_rolling_lgbm_${{ matrix.label }}_*
+          retention-days: 30
 
       - name: Save data cache
         if: always() && hashFiles('data/**') != ''

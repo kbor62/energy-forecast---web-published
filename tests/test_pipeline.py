@@ -763,7 +763,7 @@ def test_workflow_model_tag_matches_the_pipeline():
     pairs = re.findall(r"- zone: (\S+)\s+label: (\S+)", wf)
     assert pairs, "no matrix entries found"
     template = re.search(r"MODEL_TAG: (.+)", wf).group(1).strip()
-    cmd = re.search(r"run: python run_pipeline\.py (.+)", wf).group(1)
+    cmd = re.search(r"python run_pipeline\.py (.+)", wf).group(1)
     for zone, label in pairs:
         assert C.zone_config(zone)["label"] == label
         tag = template.replace("${{ matrix.label }}", label)

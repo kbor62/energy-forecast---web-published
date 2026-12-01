@@ -200,6 +200,9 @@ Nothing runs by itself. Use Windows Task Scheduler (or cron/GitHub Actions).
     Test runs: start the workflow by hand on another branch, or on main with
     "deploy" unticked. Nothing is published; download the "site" artifact.
     Caches saved on a branch are only used by that branch.
+    Backtest: tick "backtest" (and set the origin range) on a manual run; each
+    zone uploads its backtest_rolling_lgbm_<label>_* files as artifact
+    backtest-<label>. Untick "deploy" if the run is only for the backtest.
     New zone: add it to ZONES (src\config.py) and to the matrix.
 
 4.4 Check after each run
