@@ -685,6 +685,266 @@ def test_incremental_plan_and_merge():
     assert list(m["a"]) == [1.0, 2.0, 9.0, 8.0]
 
 
+# --------------------------------------------------------------------------- #
+# Several bidding zones (config.ZONES)
+
+def _repo_on_path():
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+
+def test_zone_config_is_consistent():
+    """Each zone: own price is the target (never an exog neighbour price), own load is
+    fetched, its NWP groups exist, labels are unique."""
+    import config as C
+    import fetch_openmeteo as FO
+
+    assert C.DEFAULT_ZONE in C.ZONES
+    labels = [z["label"] for z in C.ZONES.values()]
+    assert len(set(labels)) == len(labels)
+    for zone, z in C.ZONES.items():
+        assert zone not in z["price_zones"], zone
+        assert zone in z["load_zones"], zone
+        assert z["nwp_groups"] and all(g in FO.GROUPS for g in z["nwp_groups"]), zone
+        assert z["frost_station"].startswith("SN")
+    try:
+        C.zone_config("NO_9")
+    except KeyError as exc:
+        assert "NO_1" in str(exc)
+    else:
+        raise AssertionError("expected KeyError for an unknown zone")
+
+
+def test_no1_settings_are_unchanged_by_the_zone_config():
+    """The NO1 production model must see exactly the inputs it had before zones were added
+    (same ENTSO-E series, same NWP groups in the same order)."""
+    import config as C
+    import fetch_entsoe_exog as FX
+
+    z = C.zone_config("NO_1")
+    assert z["wind_zones"] == ["DE_LU", "DK_1", "DK_2", "SE_3"]
+    assert z["price_zones"] == ["NO_2", "SE_3", "DK_1", "DE_LU"]
+    assert z["load_zones"] == ["NO_1"]
+    assert z["nwp_groups"] == ["nwp_wind_DE", "nwp_wind_DK", "nwp_wind_SE3", "nwp_solar_DE", "nwp_temp_NO1"]
+    assert (FX.DEFAULT_WIND_ZONES, FX.DEFAULT_PRICE_ZONES, FX.DEFAULT_LOAD_ZONES) == \
+        (z["wind_zones"], z["price_zones"], z["load_zones"])
+
+
+def test_zones_never_share_a_file_or_model_directory():
+    """Two zones in one data/ folder (or one cache) must not overwrite each other."""
+    _repo_on_path()
+    import config as C
+    import run_pipeline as R
+
+    seen: dict[str, str] = {}
+    for zone in C.ZONES:
+        paths = R.zone_paths(zone)
+        tags = {R.model_tag(zone, *flags) for flags in
+                [(False, False, False), (False, True, True, "diff_sameh", 33), (True, True, False)]}
+        for p in list(paths.values()) + [f"models/{t}" for t in tags] + [f"data/forecast_{t}.csv" for t in tags]:
+            assert p not in seen, f"{p} used by {seen.get(p)} and {zone}"
+            seen[p] = zone
+    assert R.model_tag("NO_2", exog=True, nwp=True, target_mode="diff_sameh", decision_lag_hours=33) \
+        == "lgbm_NO2_ex_nwp_tdiff_sameh_dl33"
+    assert R.zone_paths("NO_2", exog_file="x.parquet")["exog"] == "x.parquet"   # explicit path wins
+
+
+def test_workflow_model_tag_matches_the_pipeline():
+    """forecast.yml builds MODEL_TAG by hand; it must match run_pipeline.model_tag for
+    every zone in the matrix, and the matrix must cover only configured zones."""
+    _repo_on_path()
+    import re
+
+    import config as C
+    import run_pipeline as R
+
+    wf = (Path(__file__).resolve().parent.parent / ".github/workflows/forecast.yml").read_text(encoding="utf-8")
+    pairs = re.findall(r"- zone: (\S+)\s+label: (\S+)", wf)
+    assert pairs, "no matrix entries found"
+    template = re.search(r"MODEL_TAG: (.+)", wf).group(1).strip()
+    cmd = re.search(r"python run_pipeline\.py (.+)", wf).group(1)
+    for zone, label in pairs:
+        assert C.zone_config(zone)["label"] == label
+        tag = template.replace("${{ matrix.label }}", label)
+        assert tag == R.model_tag(zone, exog="--exog" in cmd, nwp="--nwp" in cmd,
+                                  target_mode=re.search(r"--target-mode (\S+)", cmd).group(1),
+                                  decision_lag_hours=int(re.search(r"--decision-lag-hours (\d+)", cmd).group(1)))
+
+
+def _openmeteo_items(FO, groups, t, lead_value=None):
+    items = []
+    for i, (lat, lon) in enumerate(FO._points(groups)):
+        hourly = {"time": t}
+        for v in FO._variables(groups):
+            for n in FO.LEADS:
+                hourly[f"{v}_previous_day{n}"] = [float(i) + n] * len(t) if lead_value is None else [lead_value] * len(t)
+        items.append({"latitude": lat, "longitude": lon, "hourly": hourly})
+    return items
+
+
+def test_openmeteo_fetches_only_the_zone_groups():
+    """--zone NO_2 asks for (and stores) only its groups: NO2 temperature, not NO1's."""
+    import config as C
+    import fetch_openmeteo as FO
+
+    g2 = FO.select_groups(C.zone_config("NO_2")["nwp_groups"])
+    params = FO.request_params(pd.Timestamp("2026-01-01", tz=TZ), pd.Timestamp("2026-01-02", tz=TZ), "m", g2)
+    lats = params["latitude"].split(",")
+    assert "58.15" in lats and "59.91" not in lats                    # Kristiansand yes, Oslo no
+    df = FO.parse_response(_openmeteo_items(FO, g2, [1772323200, 1772326800]), groups=g2)
+    assert set(df.columns) == {f"{b}_d{n}" for b in g2 for n in FO.LEADS}
+    assert "nwp_temp_NO1_d1" not in df.columns
+    g1 = FO.select_groups(C.zone_config("NO_1")["nwp_groups"])
+    assert list(g1) == C.zone_config("NO_1")["nwp_groups"]          # order kept (feature order)
+    try:
+        FO.select_groups(["nwp_nope"])
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("expected KeyError for an unknown group")
+
+
+def test_openmeteo_refetches_a_file_that_lacks_a_zone_group():
+    """An existing NWP file without one of the zone's groups is fetched in full (an
+    incremental update would leave the new group empty before the last stored day);
+    groups the zone does not use are dropped from the file."""
+    import tempfile
+
+    import fetch_openmeteo as FO
+
+    calls = []
+
+    def fake_chunk(a, b, model, retries=4, groups=None):
+        calls.append(a)
+        idx = pd.date_range(a, b + pd.Timedelta(hours=23), freq="h", tz=TZ)
+        return pd.DataFrame({f"{g}_d{n}": 1.0 for g in groups for n in FO.LEADS}, index=idx)
+
+    orig_chunk, orig_argv = FO.fetch_chunk, sys.argv
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "nwp.parquet"
+        old_idx = pd.date_range("2026-01-01", "2026-01-20", freq="h", tz=TZ)
+        pd.DataFrame({"nwp_wind_DE_d1": 1.0, "nwp_temp_NO1_d1": 2.0}, index=old_idx).to_parquet(out)
+        try:
+            FO.fetch_chunk = fake_chunk
+            common = ["fetch_openmeteo.py", "--out", str(out), "--start", "2026-01-01", "--end", "2026-01-21",
+                      "--no_reanalysis", "--sleep", "0", "--groups"]
+            sys.argv = common + ["nwp_wind_DE", "nwp_temp_NO2"]
+            FO.main()
+            assert calls[0] == pd.Timestamp("2026-01-01", tz=TZ)       # full fetch
+            df = pd.read_parquet(out)
+            assert "nwp_temp_NO1_d1" not in df.columns and "nwp_temp_NO2_d1" in df.columns
+
+            calls.clear()
+            sys.argv = common + ["nwp_wind_DE", "nwp_temp_NO2"]
+            FO.main()
+            assert calls[0] > pd.Timestamp("2026-01-10", tz=TZ)        # now incremental
+        finally:
+            FO.fetch_chunk, sys.argv = orig_chunk, orig_argv
+
+
+def test_openmeteo_keeps_finished_chunks_when_a_run_stops():
+    """A run stopped part-way (CI time limit, API failure) keeps the chunks it finished, and
+    the next run continues from the last stored day instead of starting over."""
+    import tempfile
+
+    import fetch_openmeteo as FO
+
+    calls = []
+
+    def fake_chunk(a, b, model, retries=4, groups=None):
+        calls.append(a)
+        if fail_at is not None and len(calls) == fail_at:
+            raise RuntimeError("Open-Meteo forecasts failed: read timeout")
+        idx = pd.date_range(a, b + pd.Timedelta(hours=23), freq="h", tz=TZ)
+        return pd.DataFrame({f"{g}_d{n}": 1.0 for g in groups for n in FO.LEADS}, index=idx)
+
+    orig_chunk, orig_argv = FO.fetch_chunk, sys.argv
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "nwp.parquet"
+        sys.argv = ["fetch_openmeteo.py", "--out", str(out), "--start", "2026-01-01", "--end", "2026-03-31",
+                    "--chunk_days", "30", "--no_reanalysis", "--sleep", "0", "--groups", "nwp_wind_DE"]
+        try:
+            FO.fetch_chunk = fake_chunk
+            fail_at = 3
+            try:
+                FO.main()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("expected the third chunk to fail")
+            kept = pd.read_parquet(out)
+            assert kept.index.max() >= pd.Timestamp("2026-03-01", tz=TZ) - pd.Timedelta(days=2)
+            assert kept.index.max() < pd.Timestamp("2026-03-02", tz=TZ)
+
+            calls.clear()
+            fail_at = None
+            FO.main()
+            assert calls[0] > pd.Timestamp("2026-02-20", tz=TZ)         # resumed, not from 2026-01-01
+            done = pd.read_parquet(out)
+            assert done.index.min() == pd.Timestamp("2026-01-01", tz=TZ)
+            assert done.index.max() >= pd.Timestamp("2026-03-31", tz=TZ)
+        finally:
+            FO.fetch_chunk, sys.argv = orig_chunk, orig_argv
+
+
+def _write_zone_page(site: Path, label: str, generated: str) -> None:
+    import json
+
+    z = site / label
+    z.mkdir(parents=True)
+    (z / "forecast.json").write_text(json.dumps({"generated_at": generated}), encoding="utf-8")
+    (z / "feed.json").write_text(json.dumps({"zone": label}), encoding="utf-8")
+    (z / "forecast.csv").write_text(label, encoding="utf-8")
+
+
+def test_site_index_links_zones_and_keeps_root_urls_for_no1():
+    """--index: overview of the zone pages present; root feed.json etc. stay NO1 so the
+    single-zone URLs keep working; a zone without a page this run is named, not linked."""
+    import json
+    import tempfile
+
+    import build_site as B
+
+    with tempfile.TemporaryDirectory() as d:
+        site = Path(d)
+        _write_zone_page(site, "NO2", "2026-12-01T14:20:00+01:00")
+        assert B.build_index(site, "NO_1") == ["NO2"]       # NO1 failed: index for NO2, no root files
+        page = (site / "index.html").read_text(encoding="utf-8")
+        assert 'href="NO2/"' in page and "No forecast this run for: NO1" in page
+        assert not (site / "feed.json").exists()
+
+        _write_zone_page(site, "NO1", "2026-12-01T14:21:00+01:00")
+        assert B.build_index(site, "NO_1") == ["NO1", "NO2"]
+        assert json.loads((site / "feed.json").read_text(encoding="utf-8"))["zone"] == "NO1"
+        assert (site / "forecast.csv").read_text(encoding="utf-8") == "NO1"
+        assert "No forecast this run" not in (site / "index.html").read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            B.build_index(Path(d), "NO_1")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("expected SystemExit with no zone pages")
+
+
+def test_feed_carries_the_zone_label():
+    import tempfile
+
+    import build_site as B
+
+    price = synthetic_price()
+    gen = price.index[-30]
+    doc = {"eur_nok": 11.0, "eur_nok_source": "test", "generated_at": gen.isoformat(),
+           "forecast_origin": gen.isoformat(), "model_dir": "lgbm_NO2_x", "horizons": []}
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "p.parquet"
+        price.rename("price_EUR_per_kWh").to_frame().rename_axis("timestamp").to_parquet(p)
+        feed = B.build_feed(doc, p, "NO2")
+    assert feed["zone"] == "NO2" and feed["today"]["available"]
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

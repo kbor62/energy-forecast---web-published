@@ -1,12 +1,21 @@
-"""Build the static GitHub Pages site from the latest forecast.
+"""Build the static GitHub Pages site from the latest forecasts.
 
-Reads data/forecast_<tag>.json/.csv and the newest figs/forecast_<tag>_*.png written by
-forecast.py and writes them, plus an index.html, to the output folder (default: site/).
-Also writes feed.json: today's and tomorrow's known day-ahead prices (from --price) and
-the 48-hour forecast in one document, for other apps to read.
-Used by .github/workflows/forecast.yml; can also be run by hand to preview the page.
+Zone page (one per zone): reads data/forecast_<tag>.json/.csv and the newest
+figs/forecast_<tag>_*.png written by forecast.py and writes them, plus an index.html, to
+the output folder (default: site/<label>/, e.g. site/NO1/). Also writes feed.json:
+today's and tomorrow's known day-ahead prices (from the zone's price file) and the
+48-hour forecast in one document, for other apps to read.
 
-    python src/build_site.py --tag lgbm_ex_nwp_tdiff_sameh_dl33
+Index (--index, after the zone pages are in place): writes site/index.html linking the
+zones found, and copies the --root_zone files (feed.json, forecast.json, forecast.csv,
+forecast.png) to the site root so the URLs from the single-zone site keep working.
+Needs only the standard library.
+
+Used by .github/workflows/forecast.yml; can also be run by hand to preview the pages.
+
+    python src/build_site.py --zone NO_1 --tag lgbm_NO1_ex_nwp_tdiff_sameh_dl33
+    python src/build_site.py --zone NO_2 --tag lgbm_NO2_ex_nwp_tdiff_sameh_dl33
+    python src/build_site.py --index
 """
 
 import argparse
@@ -20,6 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 FEED_VERSION = 1
+ROOT_FILES = ("feed.json", "forecast.json", "forecast.csv", "forecast.png")
 
 
 def _day_prices(price, day, eur_nok: float) -> dict:
@@ -42,7 +52,7 @@ def _day_prices(price, day, eur_nok: float) -> dict:
     }
 
 
-def build_feed(doc: dict, price_path: Path) -> dict:
+def build_feed(doc: dict, price_path: Path, zone_label: str = "NO1") -> dict:
     """feed.json: known prices for today and tomorrow plus the forecast hours."""
     import pandas as pd
 
@@ -54,7 +64,7 @@ def build_feed(doc: dict, price_path: Path) -> dict:
     today = pd.Timestamp(doc["generated_at"]).tz_convert(TZ).normalize()
     return {
         "feed_version": FEED_VERSION,
-        "zone": "NO1",
+        "zone": zone_label,
         "generated_at": doc["generated_at"],
         "unit": "price per kWh, day-ahead spot, excl. VAT and grid fees; hourly mean of 15-minute prices",
         "eur_nok": eur_nok,
@@ -80,13 +90,94 @@ def build_feed(doc: dict, price_path: Path) -> dict:
     }
 
 
+def _nav(current: str | None, prefix: str) -> str:
+    """Links to the overview and every configured zone (prefix: path from the page to site/)."""
+    from config import ZONES
+
+    links = [f'<a href="{prefix}index.html">All zones</a>' if current else "<b>All zones</b>"]
+    for z in ZONES.values():
+        lab = html.escape(z["label"])
+        links.append(f"<b>{lab}</b>" if z["label"] == current else f'<a href="{prefix}{lab}/">{lab}</a>')
+    return '<nav class="meta">' + " · ".join(links) + "</nav>"
+
+
+STYLE = """<style>
+ body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+ img { max-width: 100%; }
+ table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+ th, td { text-align: right; padding: .25rem .5rem; border-bottom: 1px solid #ddd; }
+ th:first-child, td:first-child { text-align: left; }
+ .meta { color: #666; font-size: .85rem; }
+</style>"""
+
+
+def build_index(site: Path, root_zone: str) -> list[str]:
+    """site/index.html linking the zone pages that exist; root copies of root_zone's files.
+    Returns the labels of the zones found. Standard library only."""
+    from config import ZONES
+
+    found = [z for z in ZONES.values() if (site / z["label"] / "forecast.json").exists()]
+    if not found:
+        raise SystemExit(f"No zone pages under {site}; build them first (--zone ... --tag ...)")
+    items = []
+    for z in found:
+        doc = json.loads((site / z["label"] / "forecast.json").read_text(encoding="utf-8"))
+        lab = html.escape(z["label"])
+        img = f'<br><a href="{lab}/"><img src="{lab}/forecast.png" alt="Forecast {lab}"></a>' \
+            if (site / z["label"] / "forecast.png").exists() else ""
+        items.append(
+            f'<h2><a href="{lab}/">{lab}</a> – {html.escape(z["name"])}</h2>'
+            f'<p class="meta">Generated {html.escape(doc["generated_at"][:16].replace("T", " "))} · '
+            f'<a href="{lab}/feed.json">feed.json</a>{img}</p>'
+        )
+    missing = [z["label"] for z in ZONES.values() if z not in found]
+    note = f'<p class="meta">No forecast this run for: {", ".join(missing)}</p>' if missing else ""
+
+    root = ZONES[root_zone]["label"]
+    for name in ROOT_FILES:  # single-zone URLs (site root) keep serving the root zone
+        src = site / root / name
+        if src.exists():
+            shutil.copyfile(src, site / name)
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Electricity price forecasts</title>
+{STYLE}</head><body>
+<h1>Electricity price forecasts</h1>
+{_nav(None, "")}
+{note}
+{"".join(items)}
+<p class="meta">feed.json at the site root is {html.escape(root)} (kept for existing links).</p>
+</body></html>
+"""
+    (site / "index.html").write_text(page, encoding="utf-8")
+    print(f"Index written to {site}: zones {[z['label'] for z in found]}" + (f", missing {missing}" if missing else ""))
+    return [z["label"] for z in found]
+
+
 def main() -> None:
+    from config import DEFAULT_ZONE, ZONES, zone_config
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tag", required=True, help="Model directory name, e.g. lgbm_ex_nwp_tdiff_sameh_dl33")
-    ap.add_argument("--out", default="site", help="Output folder (default: site/)")
-    ap.add_argument("--price", default="data/entsoe_NO_1_2020-01-01_now.parquet",
-                    help="Price file for today's/tomorrow's known prices in feed.json")
+    ap.add_argument("--zone", default=DEFAULT_ZONE, choices=list(ZONES), help=f"Zone (default {DEFAULT_ZONE})")
+    ap.add_argument("--tag", help="Model directory name, e.g. lgbm_NO1_ex_nwp_tdiff_sameh_dl33")
+    ap.add_argument("--out", default=None, help="Output folder (default: site/<label>/; with --index: site/)")
+    ap.add_argument("--price", default=None,
+                    help="Price file for today's/tomorrow's known prices in feed.json "
+                         "(default: data/entsoe_<zone>_2020-01-01_now.parquet)")
+    ap.add_argument("--index", action="store_true", help="Write site/index.html and the root copies (see above)")
+    ap.add_argument("--root_zone", default=DEFAULT_ZONE, choices=list(ZONES),
+                    help=f"Zone served at the site root with --index (default {DEFAULT_ZONE})")
     args = ap.parse_args()
+
+    if args.index:
+        build_index(REPO / (args.out or "site"), args.root_zone)
+        return
+    if not args.tag:
+        ap.error("--tag is required (unless --index)")
+    label = zone_config(args.zone)["label"]
+    args.out = args.out or f"site/{label}"
+    args.price = args.price or f"data/entsoe_{args.zone}_2020-01-01_now.parquet"
 
     src_json = REPO / f"data/forecast_{args.tag}.json"
     src_csv = REPO / f"data/forecast_{args.tag}.csv"
@@ -102,7 +193,7 @@ def main() -> None:
     (out / "forecast.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
     if src_csv.exists():
         shutil.copyfile(src_csv, out / "forecast.csv")
-    feed = build_feed(doc, REPO / args.price)
+    feed = build_feed(doc, REPO / args.price, label)
     (out / "feed.json").write_text(json.dumps(feed, indent=2), encoding="utf-8")
     img = ""
     if pngs:
@@ -122,16 +213,10 @@ def main() -> None:
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Electricity price forecast NO1</title>
-<style>
- body {{ font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }}
- img {{ max-width: 100%; }}
- table {{ border-collapse: collapse; width: 100%; font-size: .9rem; }}
- th, td {{ text-align: right; padding: .25rem .5rem; border-bottom: 1px solid #ddd; }}
- th:first-child, td:first-child {{ text-align: left; }}
- .meta {{ color: #666; font-size: .85rem; }}
-</style></head><body>
-<h1>Electricity price forecast – NO1</h1>
+<title>Electricity price forecast {label}</title>
+{STYLE}</head><body>
+<h1>Electricity price forecast – {label}</h1>
+{_nav(label, "../")}
 <p class="meta">Generated {html.escape(doc["generated_at"][:16].replace("T", " "))} ·
  origin {html.escape(doc["forecast_origin"][:16].replace("T", " "))} ·
  model {html.escape(doc["model_dir"])} (trained {html.escape(str(doc.get("model_trained_at", ""))[:16].replace("T", " "))}) ·
