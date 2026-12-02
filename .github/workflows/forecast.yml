@@ -60,9 +60,9 @@ jobs:
       # = run_pipeline.model_tag(zone, exog, nwp, diff_sameh, 33); checked in the first step
       MODEL_TAG: lgbm_${{ matrix.label }}_ex_nwp_tdiff_sameh_dl33
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
           cache: pip
@@ -82,7 +82,7 @@ jobs:
       # branch are only visible to that branch (and main's are readable from it), so test
       # runs never change what main uses.
       - name: Restore data cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             data
@@ -121,7 +121,7 @@ jobs:
 
       - name: Upload backtest results
         if: inputs.backtest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: backtest-${{ matrix.label }}
           path: |
@@ -131,7 +131,7 @@ jobs:
 
       - name: Save data cache
         if: always() && hashFiles('data/**') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             data
@@ -144,7 +144,7 @@ jobs:
           ${{ inputs.backtest && '--backtest' || '' }}
 
       # Paths in the artifact are relative to site/, so the deploy job gets <label>/...
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: site-${{ matrix.label }}
           path: site/
@@ -160,13 +160,13 @@ jobs:
     outputs:
       publish: ${{ steps.publish.outputs.go }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: site-*
           path: site
@@ -185,7 +185,7 @@ jobs:
         run: python src/build_site.py --index --out site
 
       - name: Upload combined site (for inspection)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: site
           path: site/
