@@ -945,6 +945,67 @@ def test_feed_carries_the_zone_label():
     assert feed["zone"] == "NO2" and feed["today"]["available"]
 
 
+def _write_archive_zone(site, label, origin, generated, png=b"png", backtest=False):
+    import json
+
+    z = site / label
+    z.mkdir(parents=True, exist_ok=True)
+    (z / "forecast.json").write_text(json.dumps(
+        {"generated_at": generated, "forecast_origin": origin, "model_dir": f"lgbm_{label}"}), encoding="utf-8")
+    (z / "forecast.png").write_bytes(png)
+    if backtest:
+        (z / "backtest.png").write_bytes(b"bt")
+
+
+def test_archive_keeps_earlier_days_and_adds_today():
+    """--archive: earlier days are copied from the previous site, today's zone pages are
+    added, a re-run with the same origin replaces its plots, missing or unsafe files are
+    dropped, and a failed fetch stops instead of publishing an empty archive."""
+    import json
+    import tempfile
+
+    import build_site as B
+
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        day1 = d / "day1"
+        _write_archive_zone(day1, "NO1", "2026-11-30T23:00:00+01:00", "2026-12-01T14:20:00+01:00", backtest=True)
+        _write_archive_zone(day1, "NO2", "2026-11-30T23:00:00+01:00", "2026-12-01T14:21:00+01:00")
+        assert len(B.update_archive(day1, B.source_reader(None))["entries"]) == 2
+        assert (day1 / "archive" / "index.html").exists()
+
+        day2 = d / "day2"
+        _write_archive_zone(day2, "NO1", "2026-12-01T23:00:00+01:00", "2026-12-02T14:20:00+01:00")
+        (day1 / "archive" / "NO2" / "20261130_2300_forecast.png").unlink()   # listed, but gone
+        m = B.update_archive(day2, B.source_reader(day1))
+        assert [(e["zone"], e["origin"][:10]) for e in m["entries"]] == [("NO1", "2026-12-01"), ("NO1", "2026-11-30")]
+        assert (day2 / "archive" / "NO1" / "20261130_2300_backtest.png").read_bytes() == b"bt"
+
+        rerun = d / "rerun"
+        _write_archive_zone(rerun, "NO1", "2026-12-01T23:00:00+01:00", "2026-12-02T15:00:00+01:00", png=b"new")
+        m = B.update_archive(rerun, B.source_reader(day2))
+        assert len(m["entries"]) == 2 and m["entries"][0]["generated_at"].startswith("2026-12-02T15")
+        assert (rerun / "archive" / "NO1" / "20261201_2300_forecast.png").read_bytes() == b"new"
+
+        man = json.loads((rerun / "archive" / "manifest.json").read_text(encoding="utf-8"))
+        man["entries"][0]["files"] = {"forecast": "../../outside.png"}
+        (rerun / "archive" / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+        m = B.update_archive(d / "unsafe", B.source_reader(rerun))
+        assert [e["origin"][:10] for e in m["entries"]] == ["2026-11-30"]
+        assert not (d / "outside.png").exists()
+
+    def broken(rel):
+        raise SystemExit("network down")
+
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            B.update_archive(Path(d), broken)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("expected SystemExit when the previous archive cannot be read")
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0

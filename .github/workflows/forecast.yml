@@ -139,7 +139,9 @@ jobs:
           key: data-${{ matrix.zone }}-${{ github.run_id }}
 
       - name: Build zone page
-        run: python src/build_site.py --zone ${{ matrix.zone }} --tag "$MODEL_TAG" --out site/${{ matrix.label }}
+        run: >-
+          python src/build_site.py --zone ${{ matrix.zone }} --tag "$MODEL_TAG" --out site/${{ matrix.label }}
+          ${{ inputs.backtest && '--backtest' || '' }}
 
       # Paths in the artifact are relative to site/, so the deploy job gets <label>/...
       - uses: actions/upload-artifact@v4
@@ -169,6 +171,15 @@ jobs:
           pattern: site-*
           path: site
           merge-multiple: true
+
+      # Pages replaces the whole site on every publish, so the plots of earlier days are
+      # read back from the published site and this run's plots are added (site/archive/).
+      # A fetch error other than 404 (nothing published yet) stops the job: better no
+      # publish today than a site that has lost its history.
+      - name: Build archive
+        run: >-
+          python src/build_site.py --archive --out site
+          --archive_from "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
 
       - name: Build index
         run: python src/build_site.py --index --out site
